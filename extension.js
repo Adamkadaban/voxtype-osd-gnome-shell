@@ -18,6 +18,14 @@ const MAX_BAR_HEIGHT = 30;
 const DEFAULT_MAX_DURATION_SECS = 60;
 const WARNING_MAX_SECS = 60;
 const WARNING_RATIO = 0.1;
+const MODIFIER_POLL_MS = 10;
+const HELD_MODIFIERS =
+  Clutter.ModifierType.SHIFT_MASK |
+  Clutter.ModifierType.CONTROL_MASK |
+  Clutter.ModifierType.MOD1_MASK |
+  Clutter.ModifierType.MOD4_MASK |
+  Clutter.ModifierType.SUPER_MASK |
+  Clutter.ModifierType.META_MASK;
 const KEYBINDINGS = [
   ["toggle-dictation", ["voxtype", "record", "toggle"]],
   ["cancel-dictation", ["voxtype", "record", "cancel"]],
@@ -354,6 +362,7 @@ export default class VoxtypeOsdExtension extends Extension {
     ]);
 
     this._stream = null;
+    this._pendingStopSource = 0;
     this._readBuffer = new Uint8Array(FRAME_BYTES);
     this._readOffset = 0;
     this._stateMonitor = null;
@@ -452,6 +461,7 @@ export default class VoxtypeOsdExtension extends Extension {
       this._monitorSettingId = 0;
     }
     this._removeKeybindings();
+    this._cancelPendingStop();
     if (this._stream) {
       try {
         this._stream.close(null);
@@ -672,7 +682,12 @@ export default class VoxtypeOsdExtension extends Extension {
         Meta.KeyBindingFlags.NONE,
         Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
         () => {
-          if (name === "toggle-meeting") {
+          if (name === "toggle-dictation") {
+            this._toggleDictation(command);
+          } else if (name === "cancel-dictation") {
+            this._cancelPendingStop();
+            this._spawn(command);
+          } else if (name === "toggle-meeting") {
             this._toggleMeeting();
           } else if (name === "pause-resume-meeting") {
             this._pauseResumeMeeting();
@@ -686,6 +701,44 @@ export default class VoxtypeOsdExtension extends Extension {
 
   _removeKeybindings() {
     for (const [name] of KEYBINDINGS) Main.wm.removeKeybinding(name);
+  }
+
+  // Voxtype can type the result while the shortcut is still held, which would
+  // turn the text into shortcuts such as Super+L. Finish only after release.
+  _toggleDictation(command) {
+    if (this._pendingStopSource) return;
+
+    this._loadTextFile(this._statePath, (contents) => {
+      if (this._pendingStopSource) return;
+
+      if (contents?.trim() !== "recording" || !this._modifiersHeld()) {
+        this._spawn(command);
+        return;
+      }
+
+      this._pendingStopSource = GLib.timeout_add(
+        GLib.PRIORITY_DEFAULT,
+        MODIFIER_POLL_MS,
+        () => {
+          if (this._modifiersHeld()) return GLib.SOURCE_CONTINUE;
+
+          this._pendingStopSource = 0;
+          this._spawn(command);
+          return GLib.SOURCE_REMOVE;
+        },
+      );
+    });
+  }
+
+  _modifiersHeld() {
+    const [, , modifiers] = global.get_pointer();
+    return (modifiers & HELD_MODIFIERS) !== 0;
+  }
+
+  _cancelPendingStop() {
+    if (!this._pendingStopSource) return;
+    GLib.source_remove(this._pendingStopSource);
+    this._pendingStopSource = 0;
   }
 
   _toggleMeeting() {
